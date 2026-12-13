@@ -1,7 +1,7 @@
 name: Pizza
 version: '${project.version}'
 main: org.xpfarm.pizza.PizzaPlugin
-api-version: '26.1'
+api-version: '26.3'
 author: Carmelo Santana
 website: https://xpfarm.org
 description: Touch-friendly in-game menu that runs everyday xpfarm tasks for younger players
