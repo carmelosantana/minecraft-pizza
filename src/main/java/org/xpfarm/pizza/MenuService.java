@@ -79,6 +79,13 @@ public final class MenuService implements ButtonSink, Listener {
      */
     private static final int MAX_INVITE_CANDIDATES = 45;
 
+    /**
+     * The base permission for the whole menu. Enforced here, in {@link #open} and {@link
+     * #activate}, rather than only by {@code /pizza}: the tagged menu item and every renderer
+     * callback also reach the menu, and none of those paths may bypass it.
+     */
+    public static final String USE_PERMISSION = "pizza.use";
+
     private final Plugin plugin;
     private final BedrockBridge bridge;
     private final CooldownService cooldowns;
@@ -183,6 +190,10 @@ public final class MenuService implements ButtonSink, Listener {
         Objects.requireNonNull(player, "player");
         Objects.requireNonNull(menuId, "menuId");
 
+        if (!player.hasPermission(USE_PERMISSION)) {
+            sendMessage(player, "no-permission", Map.of(), "&cThat button isn't for you.");
+            return;
+        }
         Menu menu = config.menus().get(menuId);
         if (menu == null) {
             plugin.getLogger()
@@ -198,7 +209,7 @@ public final class MenuService implements ButtonSink, Listener {
         Objects.requireNonNull(menu, "menu");
         Objects.requireNonNull(button, "button");
 
-        if (!isPermitted(player, button)) {
+        if (!player.hasPermission(USE_PERMISSION) || !isPermitted(player, button)) {
             sendMessage(player, "no-permission", Map.of(), "&cThat button isn't for you.");
             return;
         }
@@ -222,6 +233,8 @@ public final class MenuService implements ButtonSink, Listener {
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
+        // Drops only expired cooldowns: an unexpired one survives the quit, so relogging cannot
+        // reset a 1h/24h reward (see CooldownService#forget).
         cooldowns.forget(id);
         consent.forget(id);
         // ChestRenderer clears its own open-menu tracking for this player from its own
@@ -412,7 +425,7 @@ public final class MenuService implements ButtonSink, Listener {
                     candidate.getName(),
                     null, null,
                     new Action.PickTarget(candidate.getUniqueId(), pick.command(), pick.consent(),
-                            origin.id(), origin.cooldown(), promptContent),
+                            origin.id(), origin.cooldown(), promptContent, origin.permission()),
                     RunAs.CONSOLE, List.of(), Duration.ZERO, false, false));
         }
         Menu picker = new Menu("target-picker", origin.label(), "Pick a player.", buttons);
@@ -426,17 +439,25 @@ public final class MenuService implements ButtonSink, Listener {
      * accept.
      */
     private void activatePickTarget(Player presser, Action.PickTarget pick) {
+        // The synthetic candidate button carries no permission of its own, so the origin
+        // button's permission and cooldown are re-checked here, at dispatch time: permissions can
+        // change (or the origin button can be reloaded away) while the picker is still open.
+        String permission = pick.originPermission();
+        if (permission != null && !permission.isBlank() && !presser.hasPermission(permission)) {
+            sendMessage(presser, "no-permission", Map.of(), "&cThat button isn't for you.");
+            return;
+        }
+        if (!cooldowns.isReady(presser.getUniqueId(), pick.originButtonId())) {
+            String remaining = formatDuration(cooldowns.remaining(presser.getUniqueId(), pick.originButtonId()));
+            sendMessage(presser, "cooldown", Map.of("time", remaining), "&eYou can do that again in %time%.");
+            return;
+        }
         Player target = Bukkit.getPlayer(pick.target());
         if (target == null || !target.isOnline()) {
             sendMessage(presser, "invite-target-offline", Map.of(), "&eThat player is no longer online.");
             return;
         }
         if (pick.consent()) {
-            if (!cooldowns.isReady(presser.getUniqueId(), pick.originButtonId())) {
-                String remaining = formatDuration(cooldowns.remaining(presser.getUniqueId(), pick.originButtonId()));
-                sendMessage(presser, "cooldown", Map.of("time", remaining), "&eYou can do that again in %time%.");
-                return;
-            }
             cooldowns.mark(presser.getUniqueId(), pick.originButtonId(), pick.cooldown());
             String content = Placeholders.apply(pick.promptContent(), Map.of("target", target.getName()));
             consent.invite(presser, target,

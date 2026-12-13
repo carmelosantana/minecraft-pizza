@@ -42,8 +42,9 @@ public sealed interface Action {
      * One candidate in the picker {@link Pick} opens. Synthesised by {@code MenuService}, never by
      * {@code ConfigParser}. Carries the origin picker button's id and cooldown so the initiator's
      * cooldown is keyed to the picker button (not this synthetic one) and marked when a request is
-     * sent.
+     * sent. {@code originPermission} is the picker button's own permission (may be null), re-checked
+     * when a candidate is chosen because this synthetic button has none of its own.
      */
     record PickTarget(UUID target, String command, boolean consent, String originButtonId,
-            java.time.Duration cooldown, String promptContent) implements Action {}
+            java.time.Duration cooldown, String promptContent, String originPermission) implements Action {}
 }

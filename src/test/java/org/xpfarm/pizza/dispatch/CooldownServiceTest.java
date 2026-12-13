@@ -12,7 +12,10 @@ package org.xpfarm.pizza.dispatch;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.*;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 final class CooldownServiceTest {
@@ -75,12 +78,70 @@ final class CooldownServiceTest {
     }
 
     @Test
-    void forgetClearsAPlayersCooldowns() {
-        CooldownService service = new CooldownService(new TickingClock());
-        service.mark(player, "main.0", Duration.ofHours(1));
+    void forgetKeepsAnUnexpiredCooldownSoRelogCannotResetIt() {
+        TickingClock clock = new TickingClock();
+        CooldownService service = new CooldownService(clock);
+        service.mark(player, "kit.0", Duration.ofHours(24));
+
+        service.forget(player); // player quits
+        clock.advance(Duration.ofMinutes(1)); // and rejoins
+
+        assertFalse(service.isReady(player, "kit.0"), "quitting must not reset a 24h reward");
+    }
+
+    @Test
+    void forgetDropsOnlyExpiredEntries() {
+        TickingClock clock = new TickingClock();
+        CooldownService service = new CooldownService(clock);
+        service.mark(player, "kit.1", Duration.ofMinutes(5));
+        service.mark(player, "kit.0", Duration.ofHours(24));
+        clock.advance(Duration.ofMinutes(10));
 
         service.forget(player);
 
-        assertTrue(service.isReady(player, "main.0"));
+        assertEquals(Map.of(player, Set.of("kit.0")),
+                Map.of(player, service.snapshot().get(player).keySet()));
+    }
+
+    @Test
+    void forgetRemovesThePlayerOnceEverythingExpired() {
+        TickingClock clock = new TickingClock();
+        CooldownService service = new CooldownService(clock);
+        service.mark(player, "kit.1", Duration.ofMinutes(5));
+        clock.advance(Duration.ofMinutes(10));
+
+        service.forget(player);
+
+        assertTrue(service.snapshot().isEmpty());
+    }
+
+    @Test
+    void restoreSkipsExpiredEntriesAndSurvivesARestart() {
+        TickingClock clock = new TickingClock();
+        CooldownService before = new CooldownService(clock);
+        before.mark(player, "kit.0", Duration.ofHours(24));
+        before.mark(player, "kit.1", Duration.ofMinutes(5));
+        Map<UUID, Map<String, Instant>> saved = before.snapshot();
+
+        clock.advance(Duration.ofHours(1)); // server was down for an hour
+        CooldownService after = new CooldownService(clock);
+        after.restore(saved);
+
+        assertFalse(after.isReady(player, "kit.0"));
+        assertEquals(Duration.ofHours(23), after.remaining(player, "kit.0"));
+        assertTrue(after.isReady(player, "kit.1"));
+        assertEquals(Set.of("kit.0"), after.snapshot().get(player).keySet());
+    }
+
+    @Test
+    void markNotifiesTheChangeListenerOnlyWhenACooldownIsRecorded() {
+        CooldownService service = new CooldownService(new TickingClock());
+        AtomicInteger changes = new AtomicInteger();
+        service.setChangeListener(changes::incrementAndGet);
+
+        service.mark(player, "main.0", Duration.ZERO);
+        service.mark(player, "main.1", Duration.ofMinutes(1));
+
+        assertEquals(1, changes.get());
     }
 }

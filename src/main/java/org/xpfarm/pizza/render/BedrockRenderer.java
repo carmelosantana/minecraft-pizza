@@ -55,6 +55,12 @@ import org.xpfarm.pizza.menu.Menu;
  * {@code FloodgateApi.sendForm} silently returns {@code true} for a Java player's UUID: an
  * unchecked send would appear to succeed while doing nothing.
  *
+ * <h2>Threading</h2>
+ *
+ * <p>Floodgate may run form handlers on its packet thread. Both handlers hand their work to
+ * {@link MainThreadHandoff} first, so the player lookup, permission checks, and {@link
+ * ButtonSink#activate} always run on the server main thread.
+ *
  * <h2>Offline players</h2>
  *
  * <p>Floodgate fires a form's {@code closedResultHandler} from {@code PlayerQuitEvent}, so a
@@ -66,11 +72,13 @@ public final class BedrockRenderer implements MenuRenderer {
     private final Plugin plugin;
     private final ButtonSink sink;
     private final BedrockBridge bridge;
+    private final MainThreadHandoff mainThread;
 
     public BedrockRenderer(Plugin plugin, ButtonSink sink, BedrockBridge bridge) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
         this.sink = Objects.requireNonNull(sink, "sink");
         this.bridge = Objects.requireNonNull(bridge, "bridge");
+        this.mainThread = MainThreadHandoff.forPlugin(plugin);
     }
 
     @Override
@@ -86,8 +94,14 @@ public final class BedrockRenderer implements MenuRenderer {
         for (Button button : visible) {
             addButton(builder, button);
         }
-        builder.validResultHandler(response -> onValid(id, menu, visible, response));
-        builder.closedResultHandler(() -> onClosed(id));
+        // Floodgate can deliver both handlers on its packet thread. The whole callback is moved to
+        // the main thread before it touches Bukkit (player lookup, permissions, dispatch); the
+        // clicked index is read off the response here because it is a plain int.
+        builder.validResultHandler(response -> {
+            int clicked = response.clickedButtonId();
+            mainThread.run(() -> onValid(id, menu, visible, clicked));
+        });
+        builder.closedResultHandler(() -> mainThread.run(() -> onClosed(id)));
 
         SimpleForm form = builder.build();
 
@@ -111,13 +125,12 @@ public final class BedrockRenderer implements MenuRenderer {
         }
     }
 
-    private void onValid(UUID id, Menu menu, List<Button> visible, SimpleFormResponse response) {
+    private void onValid(UUID id, Menu menu, List<Button> visible, int clicked) {
         Player player = Bukkit.getPlayer(id);
         if (player == null) {
             // Floodgate can invoke this after the player has already disconnected.
             return;
         }
-        int clicked = response.clickedButtonId();
         if (clicked < 0 || clicked >= visible.size()) {
             plugin.getLogger()
                     .warning("menu '" + menu.id() + "' got an out-of-range form response ("

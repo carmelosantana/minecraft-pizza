@@ -44,7 +44,7 @@ import org.xpfarm.pizza.config.MenuItemSpec;
  */
 public final class MenuItemListener implements Listener {
 
-    private static final String USE_PERMISSION = "pizza.use";
+    private static final String USE_PERMISSION = MenuService.USE_PERMISSION;
     private static final String MAIN_MENU = "main";
 
     private final Plugin plugin;

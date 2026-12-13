@@ -40,13 +40,14 @@ everyone.
 
 | Node | Default | Gates |
 |---|---|---|
-| `pizza.use` | everyone | Opening the menu |
+| `pizza.use` | everyone | Opening the menu and pressing any button — by command, the menu item, or a Bedrock form |
 | `pizza.invite` | everyone | Sending travel invites |
 | `pizza.staff` | op | The staff panel |
 | `pizza.reload` | op | `/pizza reload` |
 
 Individual buttons may name any permission node. A button whose permission a player lacks is
-omitted from their menu rather than shown greyed out.
+omitted from their menu rather than shown greyed out. The permission is checked again when the
+button is pressed, including on the player list a `pick:` button opens.
 
 ## Configuration
 
@@ -66,6 +67,16 @@ listed.
 cases. `player-elevated` grants the permission nodes in `grant` for exactly the duration of one
 dispatch and removes them in a `finally` block — needed for commands that require a player sender
 but default their permission to op, such as world travel.
+
+**`cooldown`** on a button is kept per player and survives logging out and server restarts:
+unexpired cooldowns are saved to `plugins/Pizza/cooldowns.yml` (keyed by player UUID and button
+id) shortly after each press and on shutdown. Button ids follow a button's position in its menu,
+so reordering a menu's buttons moves its saved cooldowns with the position. Delete the file to
+reset every cooldown.
+
+At startup Pizza checks that every configured command root resolves to a registered command, one
+tick after the server finishes loading so other plugins have registered theirs; a warning means
+the wrapped plugin is genuinely missing or a subcommand was renamed.
 
 ## Travelling together
 

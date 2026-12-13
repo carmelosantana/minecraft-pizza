@@ -17,6 +17,8 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandMap;
@@ -30,6 +32,7 @@ import org.xpfarm.pizza.consent.ConsentService;
 import org.xpfarm.pizza.dispatch.ActionDispatcher;
 import org.xpfarm.pizza.dispatch.CommandAllowlist;
 import org.xpfarm.pizza.dispatch.CooldownService;
+import org.xpfarm.pizza.dispatch.CooldownStore;
 import org.xpfarm.pizza.menu.Action;
 import org.xpfarm.pizza.menu.Button;
 import org.xpfarm.pizza.menu.Menu;
@@ -69,20 +72,44 @@ import org.yaml.snakeyaml.Yaml;
  * — and turns what would otherwise be a silently dead button into a startup warning. It only
  * warns: a missing root never disables the plugin or fails {@code onEnable}, since the menu still
  * works for every other button.
+ *
+ * <p>At boot the check is deferred to the first server tick: every other plugin enables during
+ * startup too, so checking inside {@link #onEnable} warned about roots (TimberBlast, SuperTrash,
+ * …) that were simply not registered <em>yet</em>. Scheduled tasks only start running once the
+ * server has finished loading every plugin, so the deferred check warns only for roots that are
+ * genuinely missing.
+ *
+ * <h2>Cooldown persistence</h2>
+ *
+ * <p>Unexpired button cooldowns are saved to {@code cooldowns.yml} in the data folder — on every
+ * change (coalesced into one async write a few seconds later) and synchronously on disable — and
+ * restored at enable, so neither relogging nor a restart resets a 1h/24h reward.
  */
 public final class PizzaPlugin extends JavaPlugin {
 
+    /** Delay before a coalesced cooldown save runs (5 s): many presses become one write. */
+    private static final long COOLDOWN_SAVE_DELAY_TICKS = 100L;
+
     private MenuService menuService;
+    private CooldownService cooldowns;
+    private final AtomicBoolean cooldownSaveQueued = new AtomicBoolean(false);
 
     @Override
     public void onEnable() {
         maybeAutoRefreshConfig();
         PizzaConfig config = parseConfig();
-        validateCommandRoots(config);
         validateMenuItemMaterial(config);
+        // Deferred to the first tick, after every plugin has enabled — see the class javadoc.
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (menuService != null) {
+                validateCommandRoots(menuService.config());
+            }
+        });
 
         CommandAllowlist allowlist = new CommandAllowlist(config.commandAllowlist());
-        CooldownService cooldowns = new CooldownService(Clock.systemUTC());
+        cooldowns = new CooldownService(Clock.systemUTC());
+        cooldowns.restore(CooldownStore.read(cooldownFile(), warning -> getLogger().warning(warning)));
+        cooldowns.setChangeListener(this::queueCooldownSave);
         ActionDispatcher dispatcher = new ActionDispatcher(this, allowlist);
         BedrockBridge bridge = BedrockBridge.create(this);
         org.xpfarm.pizza.consent.ConsentedCommandRunner consentRunner =
@@ -119,6 +146,36 @@ public final class PizzaPlugin extends JavaPlugin {
         MenuItemService menuItems = new MenuItemService(this);
         MenuItemListener menuItemListener = new MenuItemListener(this, menuService, menuItems);
         Bukkit.getPluginManager().registerEvents(menuItemListener, this);
+    }
+
+    @Override
+    public void onDisable() {
+        if (cooldowns != null) {
+            saveCooldowns();
+        }
+    }
+
+    private Path cooldownFile() {
+        return getDataFolder().toPath().resolve("cooldowns.yml");
+    }
+
+    /** Coalesces cooldown changes into one async write {@link #COOLDOWN_SAVE_DELAY_TICKS} later. */
+    private void queueCooldownSave() {
+        if (!isEnabled() || !cooldownSaveQueued.compareAndSet(false, true)) {
+            return;
+        }
+        Bukkit.getScheduler().runTaskLaterAsynchronously(this, () -> {
+            cooldownSaveQueued.set(false);
+            saveCooldowns();
+        }, COOLDOWN_SAVE_DELAY_TICKS);
+    }
+
+    private synchronized void saveCooldowns() {
+        try {
+            CooldownStore.write(cooldownFile(), cooldowns.snapshot());
+        } catch (IOException e) {
+            getLogger().log(Level.WARNING, "could not save cooldowns.yml", e);
+        }
     }
 
     /**
@@ -222,26 +279,33 @@ public final class PizzaPlugin extends JavaPlugin {
 
     private void validateCommandRoots(PizzaConfig config) {
         CommandMap commandMap = Bukkit.getCommandMap();
-        Set<String> roots = new TreeSet<>();
+        for (String root : missingCommandRoots(config, name -> commandMap.getCommand(name) != null)) {
+            getLogger()
+                    .warning("configured command root '" + root + "' does not resolve to a "
+                            + "registered command; any button that dispatches it will silently "
+                            + "do nothing until the wrapped plugin is installed (or a renamed "
+                            + "subcommand is fixed)");
+        }
+    }
+
+    /**
+     * The distinct, sorted command roots of {@code config}'s command buttons that {@code
+     * isRegistered} does not know. Pure so the root extraction is unit-testable without a server.
+     */
+    static Set<String> missingCommandRoots(PizzaConfig config, Predicate<String> isRegistered) {
+        Set<String> missing = new TreeSet<>();
         for (Menu menu : config.menus().values()) {
             for (Button button : menu.buttons()) {
-                if (button.action() instanceof Action.RunCommand runCommand) {
-                    String root = CommandAllowlist.rootOf(runCommand.command());
-                    if (!root.isEmpty()) {
-                        roots.add(root);
-                    }
+                if (!(button.action() instanceof Action.RunCommand runCommand)) {
+                    continue;
+                }
+                String root = CommandAllowlist.rootOf(runCommand.command());
+                if (!root.isEmpty() && !isRegistered.test(root)) {
+                    missing.add(root);
                 }
             }
         }
-        for (String root : roots) {
-            if (commandMap.getCommand(root) == null) {
-                getLogger()
-                        .warning("configured command root '" + root + "' does not resolve to a "
-                                + "registered command; any button that dispatches it will silently "
-                                + "do nothing until the wrapped plugin is installed (or a renamed "
-                                + "subcommand is fixed)");
-            }
-        }
+        return missing;
     }
 
     /**
